@@ -9,9 +9,11 @@
 # About
 This Spicetify plugin will automatically skip any known-AI artists. You can customize what types of AI content it skips in the `AI Filter Tags` menu.
 
-Data is collected from:
-- [SoulOverAI](https://souloverai.com/about)
-- [Zoundhub](https://zoundhub.com/)
+Data is collected from two providers:
+- [SoulOverAI](https://souloverai.com/about) – curated, tagged blocklist
+- [Zoundhub](https://zoundhub.com/) – catalog of artists scored by AI-detection signals
+
+The Zoundhub provider can be toggled on/off, and its detection confidence threshold is adjustable, from the profile settings menu.
 <br>
 
 # Install

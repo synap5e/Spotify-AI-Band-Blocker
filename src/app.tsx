@@ -6,9 +6,10 @@ async function main() {
 
   const CONFIG = {
     url: "https://raw.githubusercontent.com/xoundbyte/soul-over-ai/main/dist/artists.json",
-    zoundhubSearchUrl: "https://ellqnfjepuncnaveguzv.supabase.co/rest/v1/rpc/search_artists",
-    zoundhubSearchApiKey: "sb_publishable_AARag97tZVJl4vaeD1O_LQ_gjsnn0P9",
+    zoundhubListUrl: "https://zoundhub.com/api/artists/all",
     cacheKey: "ai-bands:list",
+    zoundhubCacheKey: "ai-bands:zoundhub-list",
+    zoundhubCacheTimestampKey: "ai-bands:zoundhub-list-ts",
     enabledKey: "ai-bands:enabled",
     allowLikedKey: "ai-bands:allowLiked",
     tagSkipStatesKey: "ai-bands:tagSkipStates",
@@ -18,6 +19,8 @@ async function main() {
     zoundhubThresholdKey: "ai-bands:zoundhubThreshold",
   };
   const ZOUNDHUB_THRESHOLD_OPTIONS = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+  // Refresh the cached Zoundhub catalog at most once per day.
+  const ZOUNDHUB_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
   // CSS for AI tags
   const aiTagStyles = document.createElement("style");
@@ -80,7 +83,9 @@ async function main() {
   const storedZoundhubThreshold = storedZoundhubThresholdRaw !== null ? Number(storedZoundhubThresholdRaw) : Number.NaN;
   let zoundhubThreshold = ZOUNDHUB_THRESHOLD_OPTIONS.includes(storedZoundhubThreshold) ? storedZoundhubThreshold : 80;
   let aiTagObserver: MutationObserver | null = null;
-  let zoundhubFallbackCache: Map<string, { isAI: boolean; score: number | null }> = new Map();
+  // Zoundhub catalog loaded from the bulk endpoint: Spotify artist ID -> submithub score (0-100, or null when unscored).
+  let zoundhubScores: Map<string, number> = new Map();
+  let zoundhubNames: Map<string, string> = new Map(); // Spotify artist ID -> Zoundhub display name
 
   if (!ZOUNDHUB_THRESHOLD_OPTIONS.includes(storedZoundhubThreshold)) {
     Spicetify.LocalStorage.set(CONFIG.zoundhubThresholdKey, zoundhubThreshold.toString());
@@ -102,210 +107,88 @@ async function main() {
     return urlMatch ? urlMatch[1] : null;
   }
 
-  type ZoundhubArtistMatch = {
-    slug: string;
-    name: string;
-  };
+  // Parse the bulk Zoundhub catalog into the in-memory score/name maps.
+  function ingestZoundhubList(data: unknown): number {
+    zoundhubScores.clear();
+    zoundhubNames.clear();
 
-  type ZoundhubTrackScore = {
-    name: string;
-    score: number;
-  };
+    if (!Array.isArray(data)) return 0;
 
-  type ZoundhubAiData = {
-    averageScore: number;
-    totalTracksAnalyzed: number;
-    tracks: ZoundhubTrackScore[];
-  };
+    for (const entry of data) {
+      if (typeof entry !== "object" || entry === null) continue;
 
-  async function lookupZoundhubArtistBySpotifyId(artistName: string, spotifyId: string): Promise<ZoundhubArtistMatch | null> {
-    const response = await fetch(CONFIG.zoundhubSearchUrl, {
-      headers: {
-        accept: "*/*",
-        apikey: CONFIG.zoundhubSearchApiKey,
-        "content-profile": "public",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ search_query: artistName }),
-      method: "POST",
-      mode: "cors",
-      credentials: "omit",
-    });
+      const record = entry as Record<string, unknown>;
+      const spotifyId = extractArtistId(
+        typeof record.spotify_id === "string" ? record.spotify_id : null
+      );
+      if (!spotifyId) continue;
 
-    if (!response.ok) {
-      throw new Error(`[AI Blocker] Zoundhub search failed with status ${response.status}`);
-    }
+      const score = record.submithub_score;
+      if (typeof score === "number" && Number.isFinite(score)) {
+        zoundhubScores.set(spotifyId, score);
+      }
 
-    const rawResults: unknown = await response.json();
-    if (!Array.isArray(rawResults)) return null;
-
-    const match = rawResults.find((entity) => {
-      if (typeof entity !== "object" || entity === null) return false;
-      const spotifyIdCandidate = (entity as { spotify_id?: unknown; spotifyId?: unknown }).spotify_id
-        ?? (entity as { spotify_id?: unknown; spotifyId?: unknown }).spotifyId;
-      const slug = (entity as { slug?: unknown }).slug;
-
-      return spotifyIdCandidate === spotifyId && typeof slug === "string" && slug.length > 0;
-    }) as { slug?: unknown; name?: unknown } | undefined;
-
-    if (!match || typeof match.slug !== "string") return null;
-
-    return {
-      slug: match.slug,
-      name: typeof match.name === "string" && match.name.trim() ? match.name : artistName,
-    };
-  }
-
-  function findArtistData(obj: unknown): { submithub?: unknown; deezer?: unknown } | null {
-    if (typeof obj !== "object" || obj === null) return null;
-
-    const asRecord = obj as Record<string, unknown>;
-    if (typeof asRecord.artist === "object" && asRecord.artist !== null) {
-      const artistRecord = asRecord.artist as Record<string, unknown>;
-      if (artistRecord.submithub !== undefined) {
-        return {
-          submithub: artistRecord.submithub,
-          deezer: artistRecord.deezer,
-        };
+      if (typeof record.name === "string" && record.name.trim()) {
+        zoundhubNames.set(spotifyId, record.name);
       }
     }
 
-    if (Array.isArray(obj)) {
-      for (const item of obj) {
-        const result = findArtistData(item);
-        if (result) return result;
-      }
-    } else {
-      for (const value of Object.values(asRecord)) {
-        const result = findArtistData(value);
-        if (result) return result;
-      }
-    }
-
-    return null;
+    return zoundhubScores.size;
   }
 
-  function extractZoundhubAiData(artistData: { submithub?: unknown; deezer?: unknown }): ZoundhubAiData | null {
-    const tracksRaw = Array.isArray(artistData.submithub) ? artistData.submithub : [];
-    const tracks = tracksRaw
-      .map((track) => {
-        if (typeof track !== "object" || track === null) return null;
+  // Load the Zoundhub catalog, refreshing from the network at most once per TTL window.
+  async function updateZoundhubList() {
+    const cached = Spicetify.LocalStorage.get(CONFIG.zoundhubCacheKey);
+    const cachedTsRaw = Spicetify.LocalStorage.get(CONFIG.zoundhubCacheTimestampKey);
+    const cachedTs = cachedTsRaw !== null ? Number(cachedTsRaw) : Number.NaN;
+    const cacheIsFresh = Number.isFinite(cachedTs) && Date.now() - cachedTs < ZOUNDHUB_CACHE_TTL_MS;
 
-        const trackRecord = track as Record<string, unknown>;
-        const score = trackRecord.score;
-        const name = trackRecord.name;
-
-        if (typeof score !== "number" || Number.isNaN(score)) return null;
-
-        return {
-          name: typeof name === "string" ? name : "Unknown",
-          score,
-        } as ZoundhubTrackScore;
-      })
-      .filter((track): track is ZoundhubTrackScore => track !== null);
-
-    if (tracks.length === 0) {
-      return {
-        averageScore: 0,
-        totalTracksAnalyzed: 0,
-        tracks,
-      };
-    }
-
-    const totalScore = tracks.reduce((sum, track) => sum + track.score, 0);
-    const averageScore = totalScore / tracks.length;
-
-    return {
-      averageScore,
-      totalTracksAnalyzed: tracks.length,
-      tracks,
-    };
-  }
-
-  function parseRscForAiScores(rscPayload: string): ZoundhubAiData | null {
-    const lines = rscPayload.split("\n");
-
-    for (const line of lines) {
-      const colonIndex = line.indexOf(":");
-      if (colonIndex === -1) continue;
-
-      const dataString = line.substring(colonIndex + 1);
-      if (!dataString.startsWith("{") && !dataString.startsWith("[")) continue;
-
+    // Seed from cache so a failed/skipped fetch still has data to work with.
+    if (cached) {
       try {
-        const parsedJson = JSON.parse(dataString);
-        const artistData = findArtistData(parsedJson);
-
-        if (artistData) {
-          return extractZoundhubAiData(artistData);
-        }
-      } catch {
-        continue;
+        ingestZoundhubList(JSON.parse(cached));
+      } catch (e) {
+        console.error("[AI Blocker] Zoundhub cache parse error", e);
       }
     }
 
-    return null;
-  }
-
-  async function getZoundhubAiDataForSlug(slug: string): Promise<ZoundhubAiData | null> {
-    const response = await fetch(`https://zoundhub.com/artist/${encodeURIComponent(slug)}`, {
-      headers: {
-        accept: "*/*",
-        "cache-control": "no-cache",
-        pragma: "no-cache",
-        rsc: "1",
-      },
-      method: "GET",
-      mode: "cors",
-      credentials: "omit",
-    });
-
-    if (!response.ok) {
-      throw new Error(`[AI Blocker] Zoundhub artist payload failed with status ${response.status}`);
-    }
-
-    const rscText = await response.text();
-    return parseRscForAiScores(rscText);
-  }
-
-  async function isArtistAIViaZoundhubFallback(artistId: string, artistName: string): Promise<{ isAI: boolean; score: number | null }> {
-    const cached = zoundhubFallbackCache.get(artistId);
-    if (cached) return cached;
-
-    const notAIResult = { isAI: false, score: null };
-
-    if (!artistName.trim()) {
-      zoundhubFallbackCache.set(artistId, notAIResult);
-      return notAIResult;
+    if (cached && cacheIsFresh) {
+      return;
     }
 
     try {
-      const artistMatch = await lookupZoundhubArtistBySpotifyId(artistName, artistId);
-      if (!artistMatch) {
-        zoundhubFallbackCache.set(artistId, notAIResult);
-        return notAIResult;
+      const res = await fetch(CONFIG.zoundhubListUrl, {
+        headers: { accept: "application/json" },
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+      });
+      if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
+
+      const data = await res.json();
+      const count = ingestZoundhubList(data);
+
+      if (count > 0) {
+        Spicetify.LocalStorage.set(CONFIG.zoundhubCacheKey, JSON.stringify(data));
+        Spicetify.LocalStorage.set(CONFIG.zoundhubCacheTimestampKey, Date.now().toString());
+        console.log(`[AI Blocker] Updated Zoundhub cache with ${count} scored artists.`);
       }
-
-      const aiData = await getZoundhubAiDataForSlug(artistMatch.slug);
-      if (!aiData || !Number.isFinite(aiData.averageScore) || aiData.totalTracksAnalyzed <= 0) {
-        zoundhubFallbackCache.set(artistId, notAIResult);
-        return notAIResult;
-      }
-
-      const isAI = aiData.averageScore >= zoundhubThreshold;
-      const result = {
-        isAI,
-        score: aiData.averageScore,
-      };
-
-      zoundhubFallbackCache.set(artistId, result);
-      return result;
     } catch (error) {
-      // Zoundhub may change over time; fail open and treat unknown lookups as non-AI.
-      console.warn(`[AI Blocker] Zoundhub fallback lookup failed for ${artistName}:`, error);
-      zoundhubFallbackCache.set(artistId, notAIResult);
-      return notAIResult;
+      // Zoundhub may be unreachable; fall back to whatever the cache provided.
+      console.warn("[AI Blocker] Zoundhub list fetch failed, using cached data if available.", error);
     }
+  }
+
+  // An artist is treated as Zoundhub-AI when its submithub score meets the user's confidence threshold.
+  function isArtistZoundhubAI(artistId: string): boolean {
+    if (!zoundhubFallbackEnabled) return false;
+    const score = zoundhubScores.get(artistId);
+    return typeof score === "number" && score >= zoundhubThreshold;
+  }
+
+  // Resolve a display name across both providers (primary list wins).
+  function getArtistDisplayName(artistId: string): string | undefined {
+    return artistNames.get(artistId) ?? zoundhubNames.get(artistId);
   }
 
   async function shouldAllowTrackBecauseLiked(trackUri: string | undefined): Promise<boolean> {
@@ -331,7 +214,7 @@ async function main() {
 
   // AI Tag Injection Functions
   function isArtistAI(artistId: string): boolean {
-    return artistData.has(artistId);
+    return artistData.has(artistId) || isArtistZoundhubAI(artistId);
   }
 
   // Used to label AI artists
@@ -394,7 +277,7 @@ async function main() {
         if (existingTag || existingNextSiblingTag) {
           return;
         }
-        const artistName = artistNames.get(artistId);
+        const artistName = getArtistDisplayName(artistId);
 
         // Get the first base child of the linkEl to make sure we're just extracting the name
         //   as opposed to "verified artist" text etc.
@@ -725,6 +608,13 @@ async function main() {
     }
   }
   await updateBanList();
+  await updateZoundhubList();
+  // Re-run injection now that the Zoundhub catalog is loaded.
+  if (showAITags) {
+    removeAllAITags();
+    removeAllAILabels();
+    injectAITags();
+  }
 
   function updateTagMenuItems() {
     // Clear existing tag menu items
@@ -776,9 +666,15 @@ async function main() {
 
           zoundhubThreshold = thresholdOption;
           Spicetify.LocalStorage.set(CONFIG.zoundhubThresholdKey, zoundhubThreshold.toString());
-          zoundhubFallbackCache.clear();
           updateZoundhubConfidenceMenuItems();
           Spicetify.showNotification(`Zoundhub confidence set to ${zoundhubThreshold}%`);
+
+          // Threshold affects which Zoundhub artists are flagged, so refresh labels too.
+          if (showAITags) {
+            removeAllAITags();
+            removeAllAILabels();
+            injectAITags();
+          }
 
           if (isEnabled) {
             checkTrack();
@@ -870,14 +766,21 @@ async function main() {
   );
 
   const zoundhubFallbackToggle = new Spicetify.Menu.Item(
-    "Zoundhub fallback",
+    "Zoundhub provider",
     zoundhubFallbackEnabled,
     (menuItem) => {
       zoundhubFallbackEnabled = !zoundhubFallbackEnabled;
       Spicetify.LocalStorage.set(CONFIG.zoundhubFallbackEnabledKey, zoundhubFallbackEnabled.toString());
       menuItem.setState(zoundhubFallbackEnabled);
-      zoundhubFallbackCache.clear();
-      Spicetify.showNotification(`Zoundhub fallback ${zoundhubFallbackEnabled ? "ON" : "OFF"}`);
+      Spicetify.showNotification(`Zoundhub provider ${zoundhubFallbackEnabled ? "ON" : "OFF"}`);
+
+      // Toggling the provider changes which artists are flagged; refresh labels and re-check.
+      if (showAITags) {
+        removeAllAITags();
+        removeAllAILabels();
+        injectAITags();
+      }
+      if (isEnabled) checkTrack();
     }
   );
 
@@ -915,30 +818,27 @@ async function main() {
     for (const artistObj of artistsToCheck) {
       const artistUri = (artistObj as any).uri;
       const artistId = extractArtistId(artistUri);
-      const artistDisplayName = artistNames.get(artistId || '') || (artistObj as any).name || 'Unknown';
+      const artistDisplayName = getArtistDisplayName(artistId || '') || (artistObj as any).name || 'Unknown';
 
       if (!artistId) continue;
 
       if (!artistData.has(artistId)) {
-        if (!zoundhubFallbackEnabled) {
-          continue;
-        }
-
-        const fallbackResult = await isArtistAIViaZoundhubFallback(artistId, (artistObj as any).name || artistDisplayName);
-        if (!fallbackResult.isAI) continue;
+        // Not in the primary blocklist: fall back to the Zoundhub catalog.
+        if (!isArtistZoundhubAI(artistId)) continue;
 
         if (!Spicetify.Player.isPlaying()) return;
 
         if (await shouldAllowTrackBecauseLiked(trackUri)) {
-          console.log(`[AI Blocker] Zoundhub fallback flagged ${artistDisplayName}, but track is liked. Allowing...`);
+          console.log(`[AI Blocker] Zoundhub flagged ${artistDisplayName}, but track is liked. Allowing...`);
           return;
         }
 
-        const scoreSuffix = fallbackResult.score !== null
-          ? ` (${fallbackResult.score.toFixed(1)}% AI via Zoundhub)`
+        const zoundhubScore = zoundhubScores.get(artistId);
+        const scoreSuffix = typeof zoundhubScore === "number"
+          ? ` (${zoundhubScore.toFixed(1)}% AI via Zoundhub)`
           : " (AI via Zoundhub)";
 
-        console.log(`[AI Blocker] Zoundhub fallback flagged ${artistDisplayName}${scoreSuffix}. Skipping...`);
+        console.log(`[AI Blocker] Zoundhub flagged ${artistDisplayName}${scoreSuffix}. Skipping...`);
         Spicetify.Player.next();
         Spicetify.showNotification(`Skipped AI Band: ${artistDisplayName.toUpperCase()}${scoreSuffix}`);
         return;
